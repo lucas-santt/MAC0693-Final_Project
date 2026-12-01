@@ -234,11 +234,10 @@ public class User : MonoBehaviour
     // (assim, clicar em qualquer peça de um móvel seleciona o móvel inteiro)
     private static Transform GetInteractableFromHit(Collider hitCollider)
     {
-        if (hitCollider.CompareTag(WallTag)) return hitCollider.transform;
-
+        // A parede pode ter o collider num filho (ex.: "Fechamento de vão" > "Parede")
         for (Transform t = hitCollider.transform; t != null; t = t.parent)
         {
-            if (t.CompareTag(MoveableTag)) return t;
+            if (t.CompareTag(WallTag) || t.CompareTag(MoveableTag)) return t;
         }
         return null;
     }
