@@ -2,29 +2,36 @@ using System.Collections.Generic;
 using UnityEngine;
 
 /// <summary>
-/// Faz as paredes principais (e colunas) sempre irem do chão até o teto.
+/// Liga as paredes ao teto (design v2: teto fixo, apoiado na estrutura).
 /// Coloque este componente no objeto "Teto".
 ///
-/// - Mover o teto para cima/baixo (no editor ou em execução) estica/encolhe todas as paredes.
-/// - Esticar uma parede com o laser (User.cs) move o teto, e as outras paredes acompanham.
+/// - Paredes e pilares ESTRUTURAIS vão sempre do chão até o teto (mover o teto estica/encolhe só eles).
+/// - Paredes de ALVENARIA têm altura própria, entre o mínimo e o teto: o teto só as encolhe se descer abaixo delas.
+/// - O User.cs usa SetWallHeight para mudar a altura de uma parede de alvenaria em metros.
 ///
-/// As paredes são esticadas pela escala Z local, a mesma usada pelo User.cs.
+/// A altura é aplicada pela escala Z local, como no resto do projeto.
 /// </summary>
 [ExecuteAlways]
 public class CeilingWalls : MonoBehaviour
 {
-    [Tooltip("Objetos cujos filhos com a tag 'Wall' seguem o teto. Se vazio, usa 'Walls' e 'Columns' irmãos do teto.")]
+    [Tooltip("Objetos cujos filhos com a tag 'Wall' são controlados. Se vazio, usa 'Walls' e 'Columns' irmãos do teto.")]
     public Transform[] wallContainers;
 
     private const string WallTag = "Wall";
 
-    // Altura do topo de cada parede em função da escala: topo = offset + escalaZ * alturaPorEscala
+    // Topo e base em função da escala Z: topo = offset + s * heightPerScale; base = bottomOffset + s * bottomPerScale
+    // (com o pivô no chão, a base não muda; a fórmula geral cobre malhas com o pivô em outro lugar)
     private struct WallEntry
     {
         public Transform wall;
         public Renderer renderer;
         public float offset;
         public float heightPerScale;
+        public float bottomOffset;
+        public float bottomPerScale;
+
+        public float Top(float s) => offset + s * heightPerScale;
+        public float Bottom(float s) => bottomOffset + s * bottomPerScale;
     }
 
     private static readonly List<CeilingWalls> instances = new List<CeilingWalls>();
@@ -71,7 +78,7 @@ public class CeilingWalls : MonoBehaviour
         ApplyIfMoved();
     }
 
-    /// <summary>Recarrega a lista de paredes (ex.: depois de criar um fechamento de vão).</summary>
+    /// <summary>Recarrega a lista de paredes (ex.: depois de cortar paredes ou criar um fechamento de vão).</summary>
     public void Rebuild()
     {
         CollectWalls();
@@ -82,17 +89,36 @@ public class CeilingWalls : MonoBehaviour
     /// <summary>Altura (y) da face de baixo do teto.</summary>
     public float CeilingBottom => ceilingRenderer != null ? ceilingRenderer.bounds.min.y : transform.position.y;
 
-    /// <summary>
-    /// Chamado ao esticar uma parede no VR: move o teto para o topo que essa parede teria com a nova escala.
-    /// </summary>
-    public void SetHeightFromWall(Transform wall, float newScaleZ)
+    /// <summary>Altura atual da parede (m) e a altura máxima permitida (até o teto).</summary>
+    public bool TryGetHeight(Transform wall, out float height, out float maxHeight)
+    {
+        height = maxHeight = 0f;
+        int i = IndexOf(wall);
+        if (i < 0) return false;
+
+        WallEntry e = walls[i];
+        float s = e.wall.localScale.z;
+        height = e.Top(s) - e.Bottom(s);
+
+        // Altura com o topo encostando no teto
+        float sCeil = (CeilingBottom - e.offset) / e.heightPerScale;
+        maxHeight = e.Top(sCeil) - e.Bottom(sCeil);
+        return true;
+    }
+
+    /// <summary>Define a altura da parede em metros (limitada ao teto). Não move o teto.</summary>
+    public void SetWallHeight(Transform wall, float height)
     {
         int i = IndexOf(wall);
         if (i < 0) return;
 
-        float newTop = walls[i].offset + newScaleZ * walls[i].heightPerScale;
-        transform.position += Vector3.up * (newTop - CeilingBottom);
-        ApplyIfMoved();
+        WallEntry e = walls[i];
+        float perScale = e.heightPerScale - e.bottomPerScale;
+        if (perScale <= 1e-6f) return;
+
+        float s = (height - (e.offset - e.bottomOffset)) / perScale;
+        if (e.Top(s) > CeilingBottom) s = (CeilingBottom - e.offset) / e.heightPerScale;
+        SetScaleZ(e, s);
     }
 
     private int IndexOf(Transform wall)
@@ -106,29 +132,42 @@ public class CeilingWalls : MonoBehaviour
 
     private void ApplyIfMoved()
     {
-        float bottom = CeilingBottom;
-        if (Mathf.Approximately(bottom, lastCeilingBottom)) return;
-        lastCeilingBottom = bottom;
+        float ceiling = CeilingBottom;
+        if (Mathf.Approximately(ceiling, lastCeilingBottom)) return;
+        lastCeilingBottom = ceiling;
 
         foreach (WallEntry e in walls)
         {
             if (e.wall == null) continue;
 
-            float scaleZ = (bottom - e.offset) / e.heightPerScale;
-            if (scaleZ <= 0f) continue;
+            if (WallInfo.TypeOf(e.wall) == WallInfo.WallType.Estrutural)
+            {
+                SetTop(e, ceiling);                 // estrutural: sempre até o teto
+            }
+            else
+            {
+                if (e.Top(e.wall.localScale.z) > ceiling) SetTop(e, ceiling); // alvenaria: só encolhe se o teto descer abaixo dela
+            }
+        }
+    }
 
-            Vector3 s = e.wall.localScale;
-            if (Mathf.Approximately(s.z, scaleZ)) continue;
-            e.wall.localScale = new Vector3(s.x, s.y, scaleZ);
+    private static void SetTop(WallEntry e, float top) => SetScaleZ(e, (top - e.offset) / e.heightPerScale);
+
+    private static void SetScaleZ(WallEntry e, float scaleZ)
+    {
+        if (scaleZ <= 0f) return;
+
+        Vector3 s = e.wall.localScale;
+        if (Mathf.Approximately(s.z, scaleZ)) return;
+        e.wall.localScale = new Vector3(s.x, s.y, scaleZ);
 
 #if UNITY_EDITOR
-            if (!Application.isPlaying)
-            {
-                UnityEditor.EditorUtility.SetDirty(e.wall);
-                UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(e.wall.gameObject.scene);
-            }
-#endif
+        if (!Application.isPlaying)
+        {
+            UnityEditor.EditorUtility.SetDirty(e.wall);
+            UnityEditor.SceneManagement.EditorSceneManager.MarkSceneDirty(e.wall.gameObject.scene);
         }
+#endif
     }
 
     private void CollectWalls()
@@ -141,12 +180,11 @@ public class CeilingWalls : MonoBehaviour
             {
                 if (!t.CompareTag(WallTag)) continue;
                 Renderer r = t.GetComponentInChildren<Renderer>();
-                if (r == null) continue;
-                if (IndexOf(t) >= 0) continue;
+                if (r == null || IndexOf(t) >= 0) continue;
 
-                if (TryMeasure(t, r, out float offset, out float heightPerScale))
+                if (TryMeasure(t, r, out WallEntry entry))
                 {
-                    walls.Add(new WallEntry { wall = t, renderer = r, offset = offset, heightPerScale = heightPerScale });
+                    walls.Add(entry);
                 }
                 else
                 {
@@ -177,19 +215,28 @@ public class CeilingWalls : MonoBehaviour
     }
 
     // Mede como o topo da parede varia com a escala Z (testando duas escalas e voltando à original)
-    private static bool TryMeasure(Transform wall, Renderer r, out float offset, out float heightPerScale)
+    private static bool TryMeasure(Transform wall, Renderer r, out WallEntry entry)
     {
         Vector3 original = wall.localScale;
         float s0 = original.z;
         float s1 = Mathf.Approximately(s0, 0f) ? 1f : s0 * 1.25f;
 
-        float top0 = r.bounds.max.y;
+        float top0 = r.bounds.max.y, bottom0 = r.bounds.min.y;
         wall.localScale = new Vector3(original.x, original.y, s1);
-        float top1 = r.bounds.max.y;
+        float top1 = r.bounds.max.y, bottom1 = r.bounds.min.y;
         wall.localScale = original;
 
-        heightPerScale = (top1 - top0) / (s1 - s0);
-        offset = top0 - heightPerScale * s0;
+        float heightPerScale = (top1 - top0) / (s1 - s0);
+        float bottomPerScale = (bottom1 - bottom0) / (s1 - s0);
+        entry = new WallEntry
+        {
+            wall = wall,
+            renderer = r,
+            heightPerScale = heightPerScale,
+            offset = top0 - heightPerScale * s0,
+            bottomPerScale = bottomPerScale,
+            bottomOffset = bottom0 - bottomPerScale * s0,
+        };
         return heightPerScale > 1e-6f;
     }
 }

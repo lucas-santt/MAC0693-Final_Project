@@ -21,6 +21,14 @@ public class User : MonoBehaviour
     public float defaultMinZ = 0.1f;
     public float defaultMaxZ = 10f;
 
+    [Header("Altura da Parede de Alvenaria")]
+    [Tooltip("Metros de altura por metro que o controle anda para frente/trás")]
+    public float wallHeightSensitivity = 2f;
+    [Tooltip("Altura mínima de uma parede de alvenaria (m)")]
+    public float minWallHeight = 0.3f;
+    [Tooltip("A altura anda em passos deste tamanho (m); 0 = livre")]
+    public float wallHeightStep = 0.05f;
+
     [Header("Configurações de Movimentação (Moveable)")]
     [Tooltip("Distância máxima permitida ao arrastar o objeto")]
     public float maxMoveDistance = 15f;
@@ -79,6 +87,17 @@ public class User : MonoBehaviour
     [Range(0f, 1f)]
     public float tintIntensity = 0.25f;
 
+    [Header("Paredes Estruturais (bloqueadas)")]
+    [Tooltip("Cor do laser ao apontar para uma parede estrutural")]
+    public Color lockedLaserColor = new Color(1f, 0.25f, 0.2f);
+    [Tooltip("Destaque da parede estrutural ao apontar")]
+    public Color objectLockedTint = new Color(1f, 0.15f, 0.1f);
+    [Tooltip("Mostra um cadeado no ponto do laser")]
+    public bool showLockIcon = true;
+    public string lockedMessage = "Parede estrutural – não pode ser modificada";
+    [Range(0f, 1f)] public float lockedHapticAmplitude = 0.6f;
+    public float lockedHapticDuration = 0.12f;
+
     private const string WallTag = "Wall";
     private const string MoveableTag = "Moveable";
 
@@ -93,7 +112,9 @@ public class User : MonoBehaviour
     private float initialWallScaleZ;
     private float currentMinZ;
     private float currentMaxZ;
-    private CeilingWalls currentCeiling; // se a parede segue um teto, esticá-la move o teto (e as outras paredes)
+    private CeilingWalls currentCeiling; // teto que limita a altura da parede (a altura é medida em metros por ele)
+    private float initialWallHeight;
+    private float maxWallHeight;
 
     // Controle de Movimentação no Chão (Moveable)
     private Plane grabHeightPlane;
@@ -123,6 +144,9 @@ public class User : MonoBehaviour
 
     // Controle de Objeto Apontado (Fase Fraca / Hover)
     private Transform hoveredObject;
+    private bool triggerConsumed;          // o aperto atual do trigger já foi usado (ex.: aviso de bloqueio)
+    private Transform lockIcon;
+    private Vector3 lastHitNormal = Vector3.up;
     private readonly List<(Material material, Color color)> tintedMaterials = new List<(Material, Color)>();
 
     void Awake()
@@ -194,6 +218,8 @@ public class User : MonoBehaviour
         {
             ReleaseObject();
         }
+
+        if (!isTriggerActivated) triggerConsumed = false;
     }
 
     // Retorna o objeto interativo atingido: a própria parede, ou o ancestral mais próximo com a tag Moveable
@@ -226,6 +252,7 @@ public class User : MonoBehaviour
             if (hitValidObject != null)
             {
                 lastValidHitPoint = hit.point; // Guarda o ponto exato onde o laser tocou no objeto
+                lastHitNormal = hit.normal;
             }
         }
 
@@ -246,13 +273,16 @@ public class User : MonoBehaviour
         {
             if (hitValidObject != null)
             {
-                currentColor = hoverLaserColor;
+                bool locked = IsLockedWall(hitValidObject);
+                currentColor = locked ? lockedLaserColor : hoverLaserColor;
 
                 if (hoveredObject != hitValidObject)
                 {
                     ClearHover();
-                    SetHover(hitValidObject);
+                    SetHover(hitValidObject, locked);
                 }
+
+                UpdateLockIcon(locked, endPoint);
             }
             else
             {
@@ -268,7 +298,7 @@ public class User : MonoBehaviour
 
     // ---------- Feedback visual (todas as malhas do objeto) ----------
 
-    private void SetHover(Transform obj)
+    private void SetHover(Transform obj, bool locked = false)
     {
         hoveredObject = obj;
         tintedMaterials.Clear();
@@ -284,7 +314,7 @@ public class User : MonoBehaviour
             }
         }
 
-        ApplyTint(objectHoverTint);
+        ApplyTint(locked ? objectLockedTint : objectHoverTint);
     }
 
     private static bool HasMainColor(Material m) => m.HasColor("_BaseColor") || m.HasColor("_Color");
@@ -313,13 +343,111 @@ public class User : MonoBehaviour
             RestoreTint();
             hoveredObject = null;
         }
+        UpdateLockIcon(false, Vector3.zero);
+    }
+
+    // ---------- Paredes estruturais ----------
+
+    private static bool IsLockedWall(Transform obj) =>
+        obj.CompareTag(WallTag) && WallInfo.TypeOf(obj) == WallInfo.WallType.Estrutural;
+
+    // Tentou editar uma parede estrutural: vibra e mostra o aviso (uma vez por aperto do trigger)
+    private void RejectLockedWall()
+    {
+        if (triggerConsumed) return;
+        triggerConsumed = true;
+
+        SendHaptic(lockedHapticAmplitude, lockedHapticDuration);
+        StatusToast.Show(lockedMessage, lastValidHitPoint + lastHitNormal * 0.05f, lockedLaserColor);
+    }
+
+    private void SendHaptic(float amplitude, float duration)
+    {
+        // XR Interaction Toolkit 3: componente HapticImpulsePlayer no controle (procurado pelo nome do tipo)
+        foreach (MonoBehaviour mb in rightControllerTransform.GetComponentsInParent<MonoBehaviour>(true))
+        {
+            if (TryInvokeHaptic(mb, amplitude, duration)) return;
+        }
+        foreach (MonoBehaviour mb in rightControllerTransform.GetComponentsInChildren<MonoBehaviour>(true))
+        {
+            if (TryInvokeHaptic(mb, amplitude, duration)) return;
+        }
+
+        // Alternativa: API de dispositivos XR
+        var device = UnityEngine.XR.InputDevices.GetDeviceAtXRNode(UnityEngine.XR.XRNode.RightHand);
+        if (device.isValid && device.TryGetHapticCapabilities(out var caps) && caps.supportsImpulse)
+        {
+            device.SendHapticImpulse(0, amplitude, duration);
+        }
+    }
+
+    private static bool TryInvokeHaptic(MonoBehaviour mb, float amplitude, float duration)
+    {
+        if (mb == null || mb.GetType().Name != "HapticImpulsePlayer") return false;
+        var method = mb.GetType().GetMethod("SendHapticImpulse", new[] { typeof(float), typeof(float) });
+        if (method == null) return false;
+        method.Invoke(mb, new object[] { amplitude, duration });
+        return true;
+    }
+
+    // Cadeado vermelho simples (feito de cubos) no ponto do laser
+    private void UpdateLockIcon(bool visible, Vector3 point)
+    {
+        if (!showLockIcon) visible = false;
+        if (!visible)
+        {
+            if (lockIcon != null) lockIcon.gameObject.SetActive(false);
+            return;
+        }
+
+        if (lockIcon == null) lockIcon = CreateLockIcon(lockedLaserColor);
+        lockIcon.gameObject.SetActive(true);
+
+        Transform head = Camera.main != null ? Camera.main.transform : null;
+        Vector3 position = point + lastHitNormal * 0.08f;
+        Vector3 toHead = head != null ? head.position - position : -rightControllerTransform.forward;
+        lockIcon.SetPositionAndRotation(position, Quaternion.LookRotation(-toHead.normalized, Vector3.up));
+        lockIcon.localScale = Vector3.one * Mathf.Clamp(toHead.magnitude * 0.6f, 0.5f, 4f);
+    }
+
+    private static Transform CreateLockIcon(Color color)
+    {
+        var root = new GameObject("Cadeado (parede estrutural)").transform;
+
+        void Part(Vector3 localPos, Vector3 size)
+        {
+            GameObject p = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Destroy(p.GetComponent<Collider>());
+            p.layer = 2; // Ignore Raycast
+            p.transform.SetParent(root, false);
+            p.transform.localPosition = localPos;
+            p.transform.localScale = size;
+            Renderer r = p.GetComponent<Renderer>();
+            r.material.color = color;
+            r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        }
+
+        Part(new Vector3(0f, 0f, 0f), new Vector3(0.05f, 0.04f, 0.012f));         // corpo
+        Part(new Vector3(-0.017f, 0.032f, 0f), new Vector3(0.008f, 0.026f, 0.008f)); // haste esquerda
+        Part(new Vector3(0.017f, 0.032f, 0f), new Vector3(0.008f, 0.026f, 0.008f));  // haste direita
+        Part(new Vector3(0f, 0.045f, 0f), new Vector3(0.042f, 0.008f, 0.008f));      // arco
+
+        root.gameObject.layer = 2;
+        return root;
     }
 
     // ---------- Agarrar / soltar ----------
 
     private void TryGrabObject()
     {
-        if (hoveredObject == null) return;
+        if (hoveredObject == null || triggerConsumed) return;
+
+        // Parede estrutural: não pode ser modificada
+        if (IsLockedWall(hoveredObject))
+        {
+            RejectLockedWall();
+            return;
+        }
 
         targetObject = hoveredObject;
 
@@ -330,6 +458,10 @@ public class User : MonoBehaviour
             initialWallScaleZ = targetObject.localScale.z;
             FetchWallLimits(targetObject);
             currentCeiling = CeilingWalls.FindFor(targetObject);
+            if (currentCeiling != null && !currentCeiling.TryGetHeight(targetObject, out initialWallHeight, out maxWallHeight))
+            {
+                currentCeiling = null;
+            }
         }
         else
         {
@@ -394,6 +526,7 @@ public class User : MonoBehaviour
     void OnDestroy()
     {
         if (collisionProxy != null) Destroy(collisionProxy.gameObject);
+        if (lockIcon != null) Destroy(lockIcon.gameObject);
     }
 
     // ---------- Escala de divisórias ----------
@@ -403,18 +536,21 @@ public class User : MonoBehaviour
         Vector3 controllerDelta = rightControllerTransform.position - initialControllerPos;
         float forwardMovement = Vector3.Dot(controllerDelta, rightControllerTransform.forward);
 
-        float rawScaleZ = initialWallScaleZ - (forwardMovement * scaleSensitivity);
-        float newScaleZ = Mathf.Clamp(rawScaleZ, currentMinZ, currentMaxZ);
-
+        // Com teto: altura em metros, de minWallHeight até o teto, em passos; o teto e as outras paredes não mudam
         if (currentCeiling != null)
         {
-            currentCeiling.SetHeightFromWall(targetObject, newScaleZ);
+            float height = initialWallHeight - forwardMovement * wallHeightSensitivity;
+            if (wallHeightStep > 0f) height = Mathf.Round(height / wallHeightStep) * wallHeightStep;
+            height = Mathf.Clamp(height, Mathf.Min(minWallHeight, maxWallHeight), maxWallHeight);
+            currentCeiling.SetWallHeight(targetObject, height);
+            return;
         }
-        else
-        {
-            Vector3 currentScale = targetObject.localScale;
-            targetObject.localScale = new Vector3(currentScale.x, currentScale.y, newScaleZ);
-        }
+
+        // Sem teto: comportamento antigo, pela escala Z com os limites de WallProperties
+        float rawScaleZ = initialWallScaleZ - (forwardMovement * scaleSensitivity);
+        float newScaleZ = Mathf.Clamp(rawScaleZ, currentMinZ, currentMaxZ);
+        Vector3 currentScale = targetObject.localScale;
+        targetObject.localScale = new Vector3(currentScale.x, currentScale.y, newScaleZ);
     }
 
     // ---------- Movimentação e rotação de móveis ----------
