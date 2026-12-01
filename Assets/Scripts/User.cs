@@ -103,6 +103,14 @@ public class User : MonoBehaviour
 
     private LineRenderer lineRenderer;
 
+    /// <summary>Verdadeiro enquanto o usuário está segurando (esticando/movendo) algo.</summary>
+    public bool IsBusy => targetObject != null;
+
+    // Estado do objeto no início do gesto, para o desfazer (#18)
+    private Vector3 grabStartLocalPosition;
+    private Quaternion grabStartLocalRotation;
+    private Vector3 grabStartLocalScale;
+
     // Estado atual da interação
     private InteractionMode currentMode = InteractionMode.None;
     private Transform targetObject;
@@ -450,6 +458,9 @@ public class User : MonoBehaviour
         }
 
         targetObject = hoveredObject;
+        grabStartLocalPosition = targetObject.localPosition;
+        grabStartLocalRotation = targetObject.localRotation;
+        grabStartLocalScale = targetObject.localScale;
 
         if (targetObject.CompareTag(WallTag))
         {
@@ -514,6 +525,7 @@ public class User : MonoBehaviour
     private void ReleaseObject()
     {
         RestoreTint();
+        RecordUndo();
 
         targetObject = null;
         hoveredObject = null;
@@ -527,6 +539,25 @@ public class User : MonoBehaviour
     {
         if (collisionProxy != null) Destroy(collisionProxy.gameObject);
         if (lockIcon != null) Destroy(lockIcon.gameObject);
+    }
+
+    // Registra o gesto que acabou de terminar no histórico de desfazer, se algo mudou
+    private void RecordUndo()
+    {
+        if (targetObject == null) return;
+
+        bool moved = (targetObject.localPosition - grabStartLocalPosition).sqrMagnitude > 1e-6f;
+        bool rotated = Quaternion.Angle(targetObject.localRotation, grabStartLocalRotation) > 0.1f;
+        bool scaled = (targetObject.localScale - grabStartLocalScale).sqrMagnitude > 1e-8f;
+        if (!moved && !rotated && !scaled) return;
+
+        string description;
+        if (currentMode == InteractionMode.ScaleWall) description = "altura da parede";
+        else if (rotated && !moved) description = $"{targetObject.name} girado";
+        else description = $"{targetObject.name} movido";
+
+        UndoManager.Record(new TransformChangeAction(targetObject,
+            grabStartLocalPosition, grabStartLocalRotation, grabStartLocalScale, description));
     }
 
     // ---------- Escala de divisórias ----------
